@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""ytm-sync: YouTube (Music) çalma listelerini ~/Music/<liste adı>/ ile eşitler.
+
+  ytm-sync                 ayarlardaki listeleri bir kez eşitle
+  ytm-sync URL...          yalnızca verilen listeleri bir kez eşitle
+  ytm-sync --izle          sürekli: her `aralik` saniyede bir eşitle (servis bunu çalıştırır)
+  ytm-sync --kuru          hiçbir şey indirme/silme, yalnızca ne yapılacağını yaz
+  ytm-sync --yeniden-dene  daha önce indirilemeyenleri 24 saati beklemeden yeniden dene
+
+Ayarlar: ~/.config/ytm-sync/ayarlar.toml (yoksa örneği oluşturulur, her turda yeniden okunur).
+
+Nasıl çalışır:
+  - Listedeki şarkılar `yt-dlp --flat-playlist -J` ile alınır (tek istek, indirme yok).
+  - Dosya adları video kimliğini taşır: "Sanatçı - Başlık [kimlik].opus". Klasörde olmayan kimlikler
+    indirilir, listede olmayan kimliklerin dosyaları silinir. Kimliği olmayan dosyalara dokunulmaz.
+  - Liste alınamazsa (ağ, gizli liste, çerez) o turda hiçbir şey silinmez. Liste boş gelirse de silinmez.
+  - Klasördeki .ytm-sync.json liste kimliğini tutar: liste yeniden adlandırılırsa klasör de adlandırılır.
+  - Sırayı korumak için klasöre "<liste adı>.m3u8" yazılır.
+  - İndirilemeyen şarkılar (bölgesel kısıt, silinmiş video) 24 saatte bir yeniden denenir.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+AYAR_DOSYASI = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ytm-sync" / "ayarlar.toml"
+DURUM_DOSYASI = ".ytm-sync.json"
+YTDLP = os.environ.get("YTM_SYNC_YTDLP", "yt-dlp")
+KIMLIK = re.compile(r"\[([A-Za-z0-9_-]{11})\]\.[^.\[\]]+$")
+SES_UZANTILARI = {".opus", ".m4a", ".mp3", ".ogg", ".flac", ".aac", ".wav", ".mka"}
+YENIDEN_DENEME = 24 * 3600
+
+ORNEK_AYAR = """\
+# ytm-sync ayarları. Her turda yeniden okunur: servis çalışırken düzenleyebilirsin.
+
+# Listeler: music.youtube.com ya da youtube.com playlist adresleri.
+# Klasör adı listenin adından gelir (~/Music/<liste adı>).
+listeler = [
+  # "https://music.youtube.com/playlist?list=PL...",
+]
+
+klasor = "~/Music"
+aralik = 900        # --izle'de iki tur arası, saniye
+bicim = "opus"      # opus (YouTube'un kendi biçimi, yeniden kodlanmaz), m4a, mp3, flac, best
+bildirim = true     # değişiklik olunca notify-send
+
+# Gizli listeler ve "Beğenilen müzikler" (list=LM) için YouTube oturumu gerekir. İkisinden biri:
+# tarayici = "firefox:~/.librewolf/XXXXXXXX.default-default"   # LibreWolf profili
+# cerez_dosyasi = "~/.config/ytm-sync/cookies.txt"                      # Netscape biçiminde
+"""
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def ayarlari_oku():
+    if not AYAR_DOSYASI.exists():
+        AYAR_DOSYASI.parent.mkdir(parents=True, exist_ok=True)
+        AYAR_DOSYASI.write_text(ORNEK_AYAR)
+        log(f"örnek ayar dosyası oluşturuldu: {AYAR_DOSYASI}")
+    with AYAR_DOSYASI.open("rb") as f:
+        a = tomllib.load(f)
+    a.setdefault("listeler", [])
+    a["klasor"] = Path(a.get("klasor", "~/Music")).expanduser()
+    a.setdefault("aralik", 900)
+    a.setdefault("bicim", "opus")
+    a.setdefault("bildirim", True)
+    return a
+
+
+def cerez_argumanlari(a):
+    if a.get("cerez_dosyasi"):
+        return ["--cookies", str(Path(a["cerez_dosyasi"]).expanduser())]
+    if a.get("tarayici"):
+        return ["--cookies-from-browser", a["tarayici"]]
+    return []
+
+
+def guvenli_ad(ad):
+    ad = re.sub(r"[/\x00]", "_", ad).strip().rstrip(".")
+    return ad[:150] or "adsiz-liste"
+
+
+def liste_kimligi(url):
+    return parse_qs(urlparse(url).query).get("list", [None])[0]
+
+
+def listeyi_al(url, a):
+    """(başlık, [(kimlik, başlık), ...]) ya da None."""
+    r = subprocess.run(
+        [YTDLP, "--flat-playlist", "-J", "--no-warnings", *cerez_argumanlari(a), url],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        log(f"  liste alınamadı: {r.stderr.strip().splitlines()[-1:] or r.returncode}")
+        return None
+    try:
+        veri = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        log("  yt-dlp çıktısı okunamadı")
+        return None
+    sarkilar, gorulen = [], set()
+    for e in veri.get("entries") or []:
+        k = e.get("id")
+        if k and len(k) == 11 and k not in gorulen:
+            gorulen.add(k)
+            sarkilar.append((k, e.get("title") or k))
+    return veri.get("title") or liste_kimligi(url) or "liste", sarkilar
+
+
+def klasoru_bul(kok, lid, ad):
+    """Liste kimliğini taşıyan klasörü bul; ad değiştiyse yeniden adlandır."""
+    hedef = kok / ad
+    if kok.is_dir():
+        for d in kok.iterdir():
+            durum = d / DURUM_DOSYASI
+            if d.is_dir() and durum.exists():
+                try:
+                    if json.loads(durum.read_text()).get("liste") == lid:
+                        if d != hedef and not hedef.exists():
+                            log(f"  liste adı değişmiş: {d.name} → {ad}")
+                            d.rename(hedef)
+                            return hedef
+                        return d
+                except (json.JSONDecodeError, OSError):
+                    pass
+    return hedef
+
+
+def yerel_dosyalar(klasor):
+    """kimlik → [dosyalar] (ses ve artıklar dahil)."""
+    dosyalar = {}
+    if klasor.is_dir():
+        for f in klasor.iterdir():
+            m = KIMLIK.search(f.name)
+            if f.is_file() and m:
+                dosyalar.setdefault(m.group(1), []).append(f)
+    return dosyalar
+
+
+def ses_dosyasi(fs):
+    return next((f for f in fs if f.suffix.lower() in SES_UZANTILARI), None)
+
+
+def indir(kimlikler, klasor, a):
+    kare_kapak = ("ThumbnailsConvertor+ffmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 "
+                  "-vf crop=\"'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'\"")
+    komut = [
+        YTDLP, "-q", "--no-playlist", "--ignore-errors", "--no-overwrites", "--no-progress", "--no-warnings",
+        "-f", "bestaudio/best", "-x", "--audio-format", a["bicim"], "--audio-quality", "0",
+        "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg", "--ppa", kare_kapak,
+        "--replace-in-metadata", "uploader,artist", r" - Topic$", "",
+        "-P", str(klasor), "-o", "%(artist,uploader)s - %(title)s [%(id)s].%(ext)s",
+        "--print", "after_move:%(artist,uploader)s - %(title)s",
+        *cerez_argumanlari(a),
+        *[f"https://www.youtube.com/watch?v={k}" for k in kimlikler],
+    ]
+    with subprocess.Popen(komut, stdout=subprocess.PIPE, text=True) as p:
+        for i, satir in enumerate(p.stdout, 1):
+            log(f"  [{i}/{len(kimlikler)}] indirildi: {satir.strip()}")
+
+
+def m3u_yaz(klasor, ad, sarkilar, durum):
+    yerel = yerel_dosyalar(klasor)
+    satirlar = ["#EXTM3U"]
+    for k, _ in sarkilar:
+        f = ses_dosyasi(yerel.get(k, []))
+        if f:
+            satirlar.append(f.name)
+    yeni = f"{ad}.m3u8"
+    eski = durum.get("m3u")
+    if eski and eski != yeni:
+        (klasor / eski).unlink(missing_ok=True)
+    (klasor / yeni).write_text("\n".join(satirlar) + "\n")
+    durum["m3u"] = yeni
+
+
+def esitle(url, a, kuru, yeniden_dene=False):
+    log(f"liste: {url}")
+    lid = liste_kimligi(url)
+    if not lid:
+        log("  adreste list= yok, atlandı")
+        return []
+    sonuc = listeyi_al(url, a)
+    if sonuc is None:
+        return []
+    baslik, sarkilar = sonuc
+    ad = guvenli_ad(baslik)
+    klasor = a["klasor"] / ad if kuru else klasoru_bul(a["klasor"], lid, ad)
+    durum_yolu = klasor / DURUM_DOSYASI
+    try:
+        durum = json.loads(durum_yolu.read_text())
+    except (OSError, json.JSONDecodeError):
+        durum = {}
+
+    istenen = {k for k, _ in sarkilar}
+    yerel = yerel_dosyalar(klasor)
+    var = {k for k, fs in yerel.items() if ses_dosyasi(fs)}
+    simdi = time.time()
+    basarisiz = {k: t for k, t in durum.get("basarisiz", {}).items() if k in istenen}
+    eksik = [k for k, _ in sarkilar if k not in var and (yeniden_dene or simdi - basarisiz.get(k, 0) > YENIDEN_DENEME)]
+    fazla = [k for k in yerel if k not in istenen]
+    adlar = dict(sarkilar)
+    log(f"  {baslik}: listede {len(sarkilar)}, klasörde {len(var)}, indirilecek {len(eksik)}, silinecek {len(fazla)}")
+
+    if not sarkilar and var:
+        log("  liste boş geldi; güvenlik için hiçbir şey silinmiyor")
+        fazla = []
+
+    degisiklik = []
+    for k in fazla:
+        for f in yerel[k]:
+            log(f"  sil: {f.name}")
+            if not kuru:
+                f.unlink(missing_ok=True)
+        degisiklik.append(f"− {ses_dosyasi(yerel[k]).stem if ses_dosyasi(yerel[k]) else k}")
+    if eksik:
+        for k in eksik:
+            log(f"  indir: {adlar[k]} [{k}]")
+        if not kuru:
+            klasor.mkdir(parents=True, exist_ok=True)
+            indir(eksik, klasor, a)
+            simdi_var = {k for k, fs in yerel_dosyalar(klasor).items() if ses_dosyasi(fs)}
+            for k in eksik:
+                if k in simdi_var:
+                    basarisiz.pop(k, None)
+                    degisiklik.append(f"+ {adlar[k]}")
+                else:
+                    basarisiz[k] = simdi
+                    log(f"  indirilemedi (24 saat sonra yeniden denenecek): {adlar[k]} [{k}]")
+
+    if not kuru and klasor.is_dir():
+        durum.update(liste=lid, ad=baslik, url=url, basarisiz=basarisiz)
+        m3u_yaz(klasor, ad, sarkilar, durum)
+        durum_yolu.write_text(json.dumps(durum, ensure_ascii=False, indent=1))
+    return [f"{baslik}: {d}" for d in degisiklik]
+
+
+def bildir(a, degisiklik):
+    if not degisiklik or not a["bildirim"] or not shutil.which("notify-send"):
+        return
+    govde = "\n".join(degisiklik[:15]) + (f"\n… ve {len(degisiklik) - 15} değişiklik daha" if len(degisiklik) > 15 else "")
+    subprocess.run(["notify-send", "-a", "ytm-sync", "Müzik klasörü güncellendi", govde], check=False)
+
+
+def tur(argumanlar):
+    a = ayarlari_oku()
+    listeler = argumanlar.url or a["listeler"]
+    if not listeler:
+        log(f"eşitlenecek liste yok: {AYAR_DOSYASI} içindeki `listeler`e adres ekle")
+        return a
+    degisiklik = []
+    for url in listeler:
+        try:
+            degisiklik += esitle(url, a, argumanlar.kuru, argumanlar.yeniden_dene)
+        except OSError as e:
+            log(f"  hata: {e}")
+    bildir(a, degisiklik)
+    return a
+
+
+def main():
+    p = argparse.ArgumentParser(description="YouTube Music çalma listelerini ~/Music ile eşitler")
+    p.add_argument("url", nargs="*", help="çalma listesi adresleri (verilmezse ayar dosyasındakiler)")
+    p.add_argument("--izle", action="store_true", help="sürekli çalış, aralıklarla eşitle")
+    p.add_argument("--kuru", action="store_true", help="yalnızca ne yapılacağını göster")
+    p.add_argument("--yeniden-dene", action="store_true", help="indirilemeyenleri 24 saati beklemeden yeniden dene")
+    argumanlar = p.parse_args()
+
+    if not shutil.which(YTDLP):
+        sys.exit("yt-dlp bulunamadı")
+    kilit_yolu = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "ytm-sync.lock"
+    kilit = open(kilit_yolu, "w")
+
+    while True:
+        try:
+            fcntl.flock(kilit, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("servis şu an eşitliyor; bitmesi bekleniyor...")
+            fcntl.flock(kilit, fcntl.LOCK_EX)
+        try:
+            a = tur(argumanlar)
+        except (tomllib.TOMLDecodeError, OSError) as e:
+            log(f"ayarlar okunamadı: {e}")
+            a = {"aralik": 900}
+        finally:
+            fcntl.flock(kilit, fcntl.LOCK_UN)
+        if not argumanlar.izle:
+            break
+        time.sleep(max(60, int(a["aralik"])))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
